@@ -287,7 +287,7 @@ int main(int argc, char **argv) {
 
     // o servidor manda logo 220 ao ligar
     code = read_ftp_response(ctrl, resp, sizeof(resp));
-    printf("S: %s\n", resp);
+    if (code > 0) printf("S: %s\n", resp);
     if (code != 220) {
         fprintf(stderr, "Falhou: greeting FTP\n");
         goto cleanup;
