@@ -1,4 +1,20 @@
-#define _DEFAULT_SOURCE // diz ao glibc “ativa também as extensões BSD/GNU”
+/*
+ * ftp_download.c — Cliente FTP mínimo (modo passivo)
+ *
+ * Uso: ./ftp_download ftp://[user:pass@]host/path
+ *
+ * Fluxo (RFC 959):
+ *   1. Resolver host (gethostbyname) e abrir ligação de controlo (porta 21)
+ *   2. Autenticar (USER/PASS) e definir TYPE I (binário)
+ *   3. PASV -> servidor devolve IP+porta para a ligação de dados
+ *   4. Abrir ligação de dados (é o cliente que liga: modo passivo)
+ *   5. RETR -> receber o ficheiro pela ligação de dados e gravar no CWD
+ *   6. Ler 226 (fim) e enviar QUIT
+ *
+ * Em caso de falha, indica a fase em que falhou.
+ */
+
+#define _DEFAULT_SOURCE // diz ao glibc "ativa também as extensões BSD/GNU"
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,8 +31,8 @@
 #define BUF_SIZE 8192
 
 
-// copia os chars entre s e e (e não incluído) para um novo buffer.
-// usei isto no parse_url para isolar os campos.
+// Copia os chars entre s e e (e não incluído) para um novo buffer.
+// Usei isto no parse_url para isolar os campos.
 static char *dup_range(const char *s, const char *e) {
     size_t n = (size_t)(e - s);
     char *r = malloc(n + 1);
@@ -27,8 +43,8 @@ static char *dup_range(const char *s, const char *e) {
 }
 
 
-// separa o URL ftp://[user:pass@]host/path
-// se não vier user:pass no URL, usa anonymous/anonymous
+// Separa o URL ftp://[user:pass@]host/path
+// Se não vier user:pass no URL, usa anonymous/anonymous.
 static int parse_url(const char *url, char **user, char **pass,
                      char **host, char **path) {
     const char *p, *slash, *at, *colon;
@@ -42,14 +58,14 @@ static int parse_url(const char *url, char **user, char **pass,
     slash = strchr(p, '/');
     at = strchr(p, '@');
 
-    // se houver @ antes da primeira /, então há user:pass
+    // Se houver @ antes da primeira /, então há user:pass.
     if (at && (!slash || at < slash)) {
         colon = memchr(p, ':', (size_t)(at - p));
         if (colon) {
             *user = dup_range(p, colon);
             *pass = dup_range(colon + 1, at);
         } else {
-            // só veio user@, password vazia
+            // Só veio user@, password vazia.
             *user = dup_range(p, at);
             *pass = strdup("");
         }
@@ -57,14 +73,14 @@ static int parse_url(const char *url, char **user, char **pass,
         slash = strchr(p, '/');
     }
 
-    // sem user:pass no URL -> anónimo
+    // Sem user:pass no URL -> anónimo.
     if (!*user) {
         *user = strdup("anonymous");
         *pass = strdup("anonymous");
     }
 
     if (!slash) {
-        // não há path, usa a raiz
+        // Não há path, usa a raiz.
         *host = strdup(p);
         *path = strdup("/");
     } else {
@@ -79,7 +95,9 @@ static int parse_url(const char *url, char **user, char **pass,
 }
 
 
-// o send pode escrever menos do que pedimos, por isso é preciso ciclo
+// O send() pode escrever menos do que pedimos (short write).
+// Por isso repetimos até enviar todos os bytes; senão o comando FTP
+// podia chegar truncado ao servidor.
 static int write_all(int fd, const char *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
@@ -91,7 +109,8 @@ static int write_all(int fd, const char *buf, size_t len) {
 }
 
 
-// lê uma linha do socket e tira o \r no fim (FTP usa \r\n)
+// Lê uma linha do socket. O FTP termina linhas com \r\n (RFC 959),
+// por isso descartamos o \r e paramos no \n.
 static int read_line(int fd, char *buf, size_t max) {
     size_t i = 0;
     char c;
@@ -107,7 +126,7 @@ static int read_line(int fd, char *buf, size_t max) {
 }
 
 
-// junta s ao fim de out
+// Junta s ao fim de out.
 static void append(char *out, size_t outsz, const char *s) {
     size_t len = strlen(out);
     if (len < outsz - 1)
@@ -115,9 +134,12 @@ static void append(char *out, size_t outsz, const char *s) {
 }
 
 
-// lê uma resposta FTP completa e devolve o código (220, 331, 227, etc)
-// uma resposta pode ter várias linhas: se o 4º char for '-' continua,
-// se for ' ' é a última. está no RFC 959.
+// Lê uma resposta FTP completa e devolve o código (220, 331, 227, ...).
+// Uma resposta pode ter várias linhas (RFC 959): o 4º char é '-'
+// nas linhas intermédias e ' ' na última. Ex.:
+//   220-Welcome to the FTP server
+//   220 Ready for new user
+// Só a última linha (com ' ') termina a resposta.
 static int read_ftp_response(int fd, char *out, size_t outsz) {
     char line[1024];
     int code = 0;
@@ -126,7 +148,7 @@ static int read_ftp_response(int fd, char *out, size_t outsz) {
     out[0] = '\0';
 
     while (1) {
-        if (++guard > 100) return -1;
+        if (++guard > 100) return -1;   // evita loop infinito
         if (read_line(fd, line, sizeof(line)) < 0)
             return -1;
 
@@ -151,8 +173,8 @@ static int read_ftp_response(int fd, char *out, size_t outsz) {
 }
 
 
-// envia um comando FTP e lê a resposta. imprime "C: ..." e "S: ..."
-// para se ver o diálogo, tal como fizemos no telnet da 1ª aula
+// Envia um comando FTP e lê a resposta. Imprime "C: ..." e "S: ..."
+// para se ver o diálogo, tal como fizemos no telnet da 1ª aula.
 static int ftp_cmd(int fd, const char *cmd, char *resp, size_t respsz) {
     char buf[2048];
     int n = snprintf(buf, sizeof(buf), "%s\r\n", cmd);
@@ -173,7 +195,7 @@ static int ftp_cmd(int fd, const char *cmd, char *resp, size_t respsz) {
 }
 
 
-// abre a ligação de controlo (porta 21)
+// Abre a ligação de controlo (porta 21).
 // gethostbyname -> getip.c , socket/connect -> clientTCP.c
 static int open_control(const char *host) {
     struct hostent *h = gethostbyname(host);
@@ -204,8 +226,9 @@ static int open_control(const char *host) {
 }
 
 
-// abre a ligação de dados e vemos o modo passivo:
-// o cliente é que se liga ao servidor, no IP/porto que vieram no 227
+// Abre a ligação de dados em modo PASSIVO (PASV).
+// É o CLIENTE que se liga ao servidor, no IP/porta que vieram no 227.
+// Isto funciona atrás de NAT/firewall, porque a ligação é de dentro para fora.
 static int open_data(const char *ip, int port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -234,8 +257,10 @@ static int open_data(const char *ip, int port) {
 }
 
 
-// a resposta do PASV -> 227 Entering Passive Mode (h1,h2,h3,h4,p1,p2)
-// o IP é h1.h2.h3.h4 e o porto é p1*256 + p2
+// A resposta ao PASV (RFC 959) tem 6 números: (h1,h2,h3,h4,p1,p2).
+// O IP é h1.h2.h3.h4; a porta é p1*256 + p2, porque p1 e p2 são
+// os dois bytes (alto e baixo) de uma porta de 16 bits.
+// Ex.: (194,108,117,16,4,17) -> 194.108.117.16:1041
 static int parse_pasv(const char *resp, char *ip, size_t ipsz, int *port) {
     const char *p = strchr(resp, '(');
     int a, b, c, d, p1, p2;
@@ -262,7 +287,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    // 1. parse do URL
+    // 1. Parse do URL.
     if (parse_url(argv[1], &user, &pass, &host, &path) < 0) {
         fprintf(stderr, "URL invalido. Usa ftp://[user:pass@]host/path\n");
         goto cleanup;
@@ -278,14 +303,14 @@ int main(int argc, char **argv) {
     char ip[64];
     int port, code;
 
-    // 2. ligação de controlo
+    // 2. Ligação de controlo.
     ctrl = open_control(host);
     if (ctrl < 0) {
         fprintf(stderr, "Falhou: ligacao de controlo\n");
         goto cleanup;
     }
 
-    // o servidor manda logo 220 ao ligar
+    // O servidor manda logo 220 ao ligar.
     code = read_ftp_response(ctrl, resp, sizeof(resp));
     if (code > 0) printf("S: %s\n", resp);
     if (code != 220) {
@@ -293,7 +318,7 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    // 3. autenticação. USER pode dar 230 (já autenticado) ou 331 (pede pass)
+    // 3. Autenticação. USER pode dar 230 (já autenticado) ou 331 (pede pass).
     snprintf(cmd, sizeof(cmd), "USER %s", user);
     code = ftp_cmd(ctrl, cmd, resp, sizeof(resp));
     if (code != 230 && code != 331) {
@@ -310,14 +335,14 @@ int main(int argc, char **argv) {
         }
     }
 
-    // 4. TYPE I = binário (não converte \r\n, é o que queremos para ficheiros)
+    // 4. TYPE I = binário (não converte \r\n, é o que queremos para ficheiros).
     code = ftp_cmd(ctrl, "TYPE I", resp, sizeof(resp));
     if (code != 200) {
         fprintf(stderr, "Falhou: TYPE I\n");
         goto cleanup;
     }
 
-    // 5. PASV: servidor responde 227 com IP/porto onde vai esperar a ligação de dados
+    // 5. PASV: servidor responde 227 com IP/porta onde vai esperar a ligação de dados.
     code = ftp_cmd(ctrl, "PASV", resp, sizeof(resp));
     if (code != 227) {
         fprintf(stderr, "Falhou: PASV\n");
@@ -331,14 +356,14 @@ int main(int argc, char **argv) {
 
     printf("Data  : %s:%d\n", ip, port);
 
-    // 6. ligação de dados (somos nós que ligamos, é o modo passivo)
+    // 6. Ligação de dados (somos nós que ligamos, é o modo passivo).
     data = open_data(ip, port);
     if (data < 0) {
         fprintf(stderr, "Falhou: ligacao de dados\n");
         goto cleanup;
     }
 
-    // 7. RETR. 150 = vai começar a mandar, 125 = ligação já aberta
+    // 7. RETR. 150 = vai começar a mandar, 125 = ligação já aberta.
     snprintf(cmd, sizeof(cmd), "RETR %s", path);
     code = ftp_cmd(ctrl, cmd, resp, sizeof(resp));
     if (code != 150 && code != 125) {
@@ -346,7 +371,7 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    // nome local = último componente do path, fica na CWD como o stor pediu
+    // Nome local = último componente do path, fica na CWD como o stor pediu.
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
     if (*base == '\0') base = "download";
@@ -358,7 +383,7 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    // 8. receber o ficheiro pela ligação de dados e gravar
+    // 8. Receber o ficheiro pela ligação de dados e gravar.
     char buf[BUF_SIZE];
     ssize_t n;
     long total = 0;
@@ -383,9 +408,9 @@ int main(int argc, char **argv) {
     close(data);
     data = -1;
 
-    // o servidor confirma o fim da transferência com 226 (ou 250)
+    // O servidor confirma o fim da transferência com 226 (ou 250).
     code = read_ftp_response(ctrl, resp, sizeof(resp));
-    printf("S: %s\n", resp);
+    if (code > 0) printf("S: %s\n", resp);
 
     if (code != 226 && code != 250) {
         fprintf(stderr, "Falhou: fim da transferencia (code %d)\n", code);
@@ -394,10 +419,11 @@ int main(int argc, char **argv) {
 
     if (ioerr) {
         fprintf(stderr, "Aviso: houve erro local ao escrever o ficheiro\n");
+        remove(base);   // não deixa ficheiro parcial no CWD
         goto cleanup;
     }
 
-    // 9. QUIT para fechar a ligação de controlo em condições
+    // 9. QUIT para fechar a ligação de controlo em condições.
     ftp_cmd(ctrl, "QUIT", resp, sizeof(resp));
 
     printf("OK: ficheiro guardado como '%s' (%ld bytes)\n", base, total);
