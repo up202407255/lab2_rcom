@@ -354,6 +354,7 @@ int main(int argc, char **argv) {
     f = fopen(base, "wb");
     if (!f) {
         perror("fopen");
+        fprintf(stderr, "Falhou: escrita local\n");
         goto cleanup;
     }
 
