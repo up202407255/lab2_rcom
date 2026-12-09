@@ -121,10 +121,12 @@ static void append(char *out, size_t outsz, const char *s) {
 static int read_ftp_response(int fd, char *out, size_t outsz) {
     char line[1024];
     int code = 0;
+    int guard = 0;
 
     out[0] = '\0';
 
     while (1) {
+        if (++guard > 100) return -1;
         if (read_line(fd, line, sizeof(line)) < 0)
             return -1;
 
@@ -175,7 +177,7 @@ static int ftp_cmd(int fd, const char *cmd, char *resp, size_t respsz) {
 // gethostbyname -> getip.c , socket/connect -> clientTCP.c
 static int open_control(const char *host) {
     struct hostent *h = gethostbyname(host);
-    if (!h) {
+    if (!h || !h->h_addr) {
         herror("gethostbyname");
         return -1;
     }
